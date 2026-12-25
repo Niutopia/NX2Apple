@@ -1,0 +1,403 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: seedds <seedds@gmail.com>
+Date: Wed, 16 Dec 2026 11:59:33 +0800
+Subject: [PATCH] gfx/nvn: wait for the writing command buffer at
+ InvalidateMappedRange (#4114)
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+Since 156745813 (#4049), nvnMemoryPoolInvalidateMappedRange and
+nvnBufferInvalidateMappedRange wait for queued GPU writes overlapping
+the invalidated range. Each tracked write carried its job's receipt,
+which nq_worker publishes only after the job's last node is committed,
+so a reader waited for the rest of the writer's submission to be
+translated and run on the GPU—and if a later node parked on an
+unsignaled CPU event, the wait aborted without waiting for the earlier
+node's already-committed fence and read stale memory.
+
+- Give each NQ_COMMANDS node with tracked GPU writes its own receipt
+  (nq_node.wreceipt), allocated when nq_write_add records a valid write,
+  merge write ranges only within one node, and publish wreceipt with
+  the fence of the Metal submission that encoded the node.
+- When nvn_queue_wait_range aborts on a CPU-event-parked receipt, still
+  harvest fences from any remaining already-published receipts in
+  need[] (swap-remove in nq_writes_prune_locked can place a parked
+  overlapping receipt ahead of an earlier node's receipt).
+- Log a per-300-frame readback wait summary in hle_nvn.c using relaxed
+  atomic counters in nvn_queue.inc.
+- Add cases 5 and 6 to t_invalidate_sync.m covering disjoint and
+  reordered overlapping writes ahead of a parked CPU event, and record
+  the finding in docs/reference/nvn-objects.md, docs/agents/symptoms.md,
+  and Donkey Kong Bananza's note.
+
+Checked: t_invalidate_sync 35/35 (DM_NVN_SB_SNAP=0/1), t_wait_event
+115/115 (x2), t_queue_lifetime 49/49 (x2), t_linear_readback 74/74,
+lint_c.py tidy (hle_nvn.c, 0 above baseline), test_docs.py 10/10,
+docs_symptoms.py --check, dmhost build + --check-tables, and
+regress.py check on Super Mario Bros. Wonder (010015100B514000, PASS).
+
+Co-authored-by: Kayyluhh <140292712+Kayyluhh@users.noreply.github.com>
+(cherry picked from commit 7515700eed9d0385263bea104e0cac8658fe60e0)
+
+Upstream-Status: backport 7515700eed9d
+Reason: InvalidateMappedRange waits for the writing command buffer; the TotK judder fix (#4146) builds on it
+Issue: seedds/nxnative#4114
+
+---
+ dm/games/040074A01BF12000/README.md |   1 +
+ dm/gfx/nvn/hle_nvn.c                |   5 ++
+ dm/gfx/nvn/nvn_queue.inc            |  75 ++++++++++++++++-----
+ dm/gfx/tests/t_invalidate_sync.m    | 100 +++++++++++++++++++++++++++-
+ docs/reference/nvn-objects.md       |   6 ++
+ 5 files changed, 168 insertions(+), 19 deletions(-)
+
+diff --git a/dm/games/040074A01BF12000/README.md b/dm/games/040074A01BF12000/README.md
+index b27a2db7..30cc5143 100644
+--- a/dm/games/040074A01BF12000/README.md
++++ b/dm/games/040074A01BF12000/README.md
+@@ -112,6 +112,7 @@ Each step below stopped the boot before its fix:
+ ## Found on this game
+ 
+ - [CPU readbacks via InvalidateMappedRange race queued GPU writes](../../../docs/reference/nvn-objects.md#cpu-readbacks-via-invalidatemappedrange-race-queued-gpu-writes): Hilltop Layer `ModelCluster` grass loaded patchily and stayed bare at sharp cell boundaries until entered because `readSelectedCells` (`main+0x11a7e0`) invalidated and read double-buffered `SsboSelectedCells` (~2.8 ms after `Submit`) while `7516216f8dcdb9e1_b` on async compute queue `q=8` was still queued in `nq_worker` or running on Metal ([issue #4049](https://github.com/seedds/nxnative/issues/4049)). Resolved.
++- [A readback waited for the writer's whole submission](../../../docs/reference/nvn-objects.md#a-readback-waited-for-the-writers-whole-submission): after #4049's fix, `readSelectedCells` blocked the game thread 13-15 ms a frame at full decoration distance (gameplay 51-56 fps on an M3 Max, with the game's own drops to 30); with a receipt per command buffer it waits 4-6 ms and gameplay holds 58-60 fps. Resolved.
+ - [Storage buffers bound with size 0](../../../docs/reference/nvn-objects.md#storage-buffers-bound-with-size-0): Forest Layer large red vines drew without thorns and Forest/Hilltop `ModelCluster` surface foliage disappeared after `b8604e3ce` routed `size == 0` `NVN_RB_SBUFP` bindings (`SsboSelectedCells` in `alModelClusterVisibilityCellSelector`, `7516216f8dcdb9e1_b`) to `dummy_buf()` ([issue #4003](https://github.com/seedds/nxnative/issues/4003)). Resolved.
+ - [The 120 Hz link shifts cadence after ~100 s in ProMotion fullscreen](../../../docs/reference/frame-rate.md#the-120-hz-link-shifts-cadence-after-100-s-in-promotion-fullscreen): M2 Max (macOS 27.2.1, [issue #3816](https://github.com/seedds/nxnative/issues/3816)) dropped to `53.3–56.0 fps` (`29.17 ms` every 6–11 frames) after `~70–110 s` on the 120 Hz link; bypassing `CAMetalDisplayLink` (`DM_PRESENT_LINK=0`) held `59.62 fps` over 8.7 min with 0 episodes and 11× fewer dropped frames. Now automatic for plain 60/30 fps in kept VRR fullscreen.
+ 
+diff --git a/dm/gfx/nvn/hle_nvn.c b/dm/gfx/nvn/hle_nvn.c
+index f521ca52..f8124d3f 100644
+--- a/dm/gfx/nvn/hle_nvn.c
++++ b/dm/gfx/nvn/hle_nvn.c
+@@ -3010,6 +3010,11 @@ static void tsummary(uint64_t frame) {
+         if (frame % 300 == 0) { unsigned wn = 0; uint32_t wq = dm_guest_work_qos(&wn); char rl[1024]; rt_line(rl, sizeof rl);   // the declaring threads themselves, not the thread presenting (the game may present from another)
+             LOG("[nvn] thread policy: %s; %u guest worker threads QoS %#x; present QoS %#x", rl, wn, wq, mtl_present_qos()); }
+         py = cy; pk = ck; pw = cw; }
++      { static uint64_t pwr[6]; uint64_t wr[6]; nq_wait_range_stats(wr);   // InvalidateMappedRange's wait for queued GPU writes (nvn_queue.inc)
++        if (pf && frame > pf && wr[0] > pwr[0]) { double nf = (double)(frame - pf);
++            LOG("[nvn] readback waits up to frame %llu (InvalidateMappedRange), per frame: %.1f calls, %.2f waited for a writer's translation (%.3f ms), %.2f for the GPU to run it (%.3f ms); longest call %.3f ms", frame,
++                (double)(wr[0] - pwr[0]) / nf, (double)(wr[1] - pwr[1]) / nf, (double)(wr[3] - pwr[3]) / 1e6 / nf, (double)(wr[2] - pwr[2]) / nf, (double)(wr[4] - pwr[4]) / 1e6 / nf, (double)wr[5] / 1e6); }
++        memcpy(pwr, wr, sizeof pwr); }
+       pi = ci; pc = cc; pd = dr_; pf = frame; }
+     uint64_t up, re, es = mtl_pkg_edge_skips(), fa, pr, op, oc, ea, eb, ep, ef, efb, wtb, wtn; mtl_pkg_stats(&up, &re); mtl_pkg_edge_stats(&ea, &eb, &ep, &ef, &efb); mtl_wt_stats(&wtb, &wtn); nvn_dirty_stats(&fa, &pr); nvn_dirty_open_stats(&op, &oc);
+     { uint64_t sh, st, sm; mtl_spare_stats(&sh, &st, &sm); LOG("[nvn] packaged textures' spares: held %llu, retired idle or at memory pressure %llu, %llu MB", (unsigned long long)sh, (unsigned long long)st, (unsigned long long)sm); }
+diff --git a/dm/gfx/nvn/nvn_queue.inc b/dm/gfx/nvn/nvn_queue.inc
+index a905647b..d12ce018 100644
+--- a/dm/gfx/nvn/nvn_queue.inc
++++ b/dm/gfx/nvn/nvn_queue.inc
+@@ -18,10 +18,11 @@ typedef struct nq_node {
+     mtl_ubq *ubq;     // NQ_COMMANDS: submit-time uniform snapshots in pooled GPU buffers (mtl_ubq_take)
+     mtl_b2tq *b2tq;   // NQ_COMMANDS: submit-time buffer-to-texture upload snapshots in pooled GPU buffers (mtl_b2tq_take)
+     mtl_sbq *sbq;     // NQ_COMMANDS: submit-time read-only compute storage snapshots in pooled GPU buffers (mtl_sbq_take)
++    nq_receipt *wreceipt;   // NQ_COMMANDS with tracked GPU writes: published with this node's own fence when it is committed (nvn_queue_wait_range)
+ } nq_node;
+ // Compute program and storage bindings tracked per queue at submit for mtl_sbq_take and pending GPU write ranges.
+ typedef struct nq_cs { uint64_t prog; uint16_t ssbo_bound; p_bind_buf ssbo[16]; } nq_cs;
+-typedef struct nq_range { uint64_t lo, hi; } nq_range;
++typedef struct nq_range { uint64_t lo, hi; nq_receipt *r; } nq_range;   // r: the receipt of the node that writes the range
+ typedef struct nq_write { uint64_t lo, hi; nq_receipt *receipt; } nq_write;
+ typedef struct nq_owned { struct nq_owned *next; unsigned kind; uint64_t data[]; } nq_owned;
+ // An empty open job stays at the head of its queue until more nodes arrive.
+@@ -352,6 +353,7 @@ static void *nq_worker(void *unused) {
+         for (nq_node *cur = b_head, *nx; cur; cur = nx) {
+             nx = cur->next;
+             if(cur->pending_wait) atomic_fetch_sub_explicit(&nq_pending_events,1,memory_order_release);
++            if(cur->wreceipt) { nq_publish(cur->wreceipt,q->physical); nq_put(cur->wreceipt); cur->wreceipt=NULL; }
+             if(fence) for(unsigned i=0;i<cur->signal_count;i++) nq_event_issued(cur->signals[i].event,fence,cur->signals[i].mode,cur->signals[i].value);
+             if(cur->receipt) nq_put(cur->receipt);
+             if(cur->next_receipt) nq_put(cur->next_receipt);
+@@ -466,8 +468,12 @@ static const uint64_t NQ_WRITE_MASK =
+ static inline int nq_is_write_op(uint32_t op) {
+     return op < 64 ? (int)((NQ_WRITE_MASK >> op) & 1u) : (op == OP_REPORT_VALUE);
+ }
+-static void nq_write_add(nq_job *j, uint64_t addr, uint64_t size) {
+-    if (!addr) return;
++// A write belongs to the node (Metal command buffer) that performs it, not to the whole submission: a reader waits for that node's commit and
++// its fence, not for the job's last node. Donkey Kong Bananza reads back a buffer its GPU wrote every frame (readSelectedCells, #4049): with
++// the job's receipt each read waited 8-11 ms for the rest of the writer's submission to be translated and 4-5 ms for it to run, with the
++// node's 3-5 ms and about 1 ms. Only the producer touches the open node, so its receipt is made and referenced here without the lock.
++static void nq_write_add(nq_job *j, nq_node *n, uint64_t addr, uint64_t size) {
++    if (!addr || !n) return;
+     uint64_t lo = addr, hi;
+     if (size) {
+         hi = size > UINT64_MAX - lo ? UINT64_MAX : lo + size;
+@@ -476,7 +482,9 @@ static void nq_write_add(nq_job *j, uint64_t addr, uint64_t size) {
+         hi = (mtl_pool_span(lo, &plo, &phi) && phi > lo) ? phi : UINT64_MAX;
+     }
+     if (hi <= lo) return;
++    if (!n->wreceipt) n->wreceipt = nq_new();
+     for (unsigned i = 0; i < j->nwrites; i++) {
++        if (j->writes[i].r != n->wreceipt) continue;
+         if (j->writes[i].lo <= lo && j->writes[i].hi >= hi) return;
+         if (lo <= j->writes[i].lo && hi >= j->writes[i].hi) { j->writes[i].lo = lo; j->writes[i].hi = hi; return; }
+     }
+@@ -486,7 +494,8 @@ static void nq_write_add(nq_job *j, uint64_t addr, uint64_t size) {
+         if (!nw) die("queue write-range allocation failed");
+         j->writes = nw; j->cwrites = nc;
+     }
+-    j->writes[j->nwrites++] = (nq_range){lo, hi};
++    n->wreceipt->refs++;
++    j->writes[j->nwrites++] = (nq_range){lo, hi, n->wreceipt};
+ }
+ static void nq_writes_prune_locked(uint64_t done) {
+     unsigned i = 0;
+@@ -509,10 +518,8 @@ static void nq_writes_publish_locked(nq_job *j) {
+         if (!nw) die("queue write-table allocation failed");
+         nq_writes = nw; nq_writes_cap = nc;
+     }
+-    for (unsigned i = 0; i < j->nwrites; i++) {
+-        j->receipt->refs++;
+-        nq_writes[nq_writes_len++] = (nq_write){j->writes[i].lo, j->writes[i].hi, j->receipt};
+-    }
++    for (unsigned i = 0; i < j->nwrites; i++)   // the range's reference to its node's receipt moves to the table
++        nq_writes[nq_writes_len++] = (nq_write){j->writes[i].lo, j->writes[i].hi, j->writes[i].r};
+     atomic_store_explicit(&nq_writes_n, nq_writes_len, memory_order_release);
+     free(j->writes); j->writes = NULL; j->nwrites = j->cwrites = 0;
+ }
+@@ -542,32 +549,32 @@ static inline void nq_track_rec(nq_job *j, nq_node *n, const uint8_t *p, op_hdr
+         }
+         for (uint32_t wm = (uint32_t)j->cs->ssbo_bound & wr; wm; wm &= wm - 1) {
+             const p_bind_buf *b = &j->cs->ssbo[__builtin_ctz(wm)];
+-            if (b->addr) nq_write_add(j, b->addr, b->size);
++            if (b->addr) nq_write_add(j, n, b->addr, b->size);
+         }
+     } else if (h.op == OP_COPY_B2B) {
+         if (h.size < 32) return;
+         uint64_t dst, sz; memcpy(&dst, p + 16, 8); memcpy(&sz, p + 24, 8);
+-        if (sz) nq_write_add(j, dst, sz);
++        if (sz) nq_write_add(j, n, dst, sz);
+     } else if (h.op == OP_CLEAR_BUF) {
+         if (h.size < 8 + sizeof(p_clear_buf)) return;
+         p_clear_buf cb; memcpy(&cb, p + 8, sizeof cb);
+-        if (cb.size) nq_write_add(j, cb.addr, cb.size);
++        if (cb.size) nq_write_add(j, n, cb.addr, cb.size);
+     } else if (h.op == OP_UPDATE_UB) {
+         if (h.size < 24) return;
+         uint64_t dst, sz; memcpy(&dst, p + 8, 8); memcpy(&sz, p + 16, 8);
+-        if (sz) nq_write_add(j, dst, sz);
++        if (sz) nq_write_add(j, n, dst, sz);
+     } else if (h.op == OP_REPORT_COUNTER) {
+         if (h.size < 24) return;
+         uint64_t dst; memcpy(&dst, p + 16, 8);
+-        nq_write_add(j, dst, 16);
++        nq_write_add(j, n, dst, 16);
+     } else if (h.op == OP_REPORT_VALUE) {
+         if (h.size < 8 + sizeof(p_report_value)) return;
+         p_report_value rv; memcpy(&rv, p + 8, sizeof rv);
+-        nq_write_add(j, rv.addr, 16);
++        nq_write_add(j, n, rv.addr, 16);
+     } else if (h.op == OP_TF_BIND) {
+         if (h.size < 8 + sizeof(p_tf_bind)) return;
+         p_tf_bind tf; memcpy(&tf, p + 8, sizeof tf);
+-        if (tf.addr) nq_write_add(j, tf.addr, tf.size);
++        if (tf.addr) nq_write_add(j, n, tf.addr, tf.size);
+     }
+ }
+ // One record of a recording, copied into the job (its object pointers snapshotted); waits and fences cut the job. A signal does not: its value is published when the commands
+@@ -606,7 +613,7 @@ static void nq_record_one(nq_job *j,const uint8_t *p,op_hdr h) {
+         }
+         if(h.op==OP_COPY_T2B && h.size>=8+sizeof(p_copy_b2t)) {
+             const p_copy_b2t *c=(const p_copy_b2t *)(n->bytes+offset+8);
+-            if(c->src) nq_write_add(j, c->src, 0);
++            if(c->src) nq_write_add(j, n, c->src, 0);
+         }
+         if(h.op==OP_SIGNAL_EVENT) {
+             nq_signal sig; memcpy(&sig.event,a,8); memcpy(&sig.mode,a+8,4); memcpy(&sig.value,a+12,4); nq_signal_add(n,sig);
+@@ -727,11 +734,29 @@ uint64_t nvn_queue_present(queue_t *q,const tex_t *t,double period,const int cro
+     nq_enqueue(nq_get(q),j); pthread_mutex_unlock(&nq_mu); return ticket;
+ }
+ void nvn_queue_test_hold(int on) { pthread_mutex_lock(&nq_mu); nq_test_held=on; nq_parked_cpu=0; pthread_cond_broadcast(&nq_cv); pthread_mutex_unlock(&nq_mu); }
++// What InvalidateMappedRange's wait costs the calling (game) thread, for the 300-frame summary:
++// calls, calls that waited for a writer to be translated, calls that waited for the GPU to run it,
++// nanoseconds in each wait, and the longest single call (reset at each read).
++static _Atomic uint64_t nq_wr_calls, nq_wr_pub_n, nq_wr_gpu_n, nq_wr_pub_ns, nq_wr_gpu_ns, nq_wr_max_ns;
++static void nq_wait_range_stats(uint64_t v[6]) {
++    v[0] = atomic_load_explicit(&nq_wr_calls, memory_order_relaxed);
++    v[1] = atomic_load_explicit(&nq_wr_pub_n, memory_order_relaxed);
++    v[2] = atomic_load_explicit(&nq_wr_gpu_n, memory_order_relaxed);
++    v[3] = atomic_load_explicit(&nq_wr_pub_ns, memory_order_relaxed);
++    v[4] = atomic_load_explicit(&nq_wr_gpu_ns, memory_order_relaxed);
++    v[5] = atomic_exchange_explicit(&nq_wr_max_ns, 0, memory_order_relaxed);
++}
++static void nq_wr_note_max(uint64_t ns) {
++    uint64_t m = atomic_load_explicit(&nq_wr_max_ns, memory_order_relaxed);
++    while (ns > m && !atomic_compare_exchange_weak_explicit(&nq_wr_max_ns, &m, ns, memory_order_relaxed, memory_order_relaxed)) {}
++}
+ // Wait for any queued or in-flight GPU writes overlapping [lo, hi) so the CPU observes them
+ // after InvalidateMappedRange. Waits only on the specific writer receipts (never unrelated later
+ // work) and yields immediately if every non-empty queue is parked on an unsignaled CPU event.
+ void nvn_queue_wait_range(uint64_t lo, uint64_t hi) {
++    atomic_fetch_add_explicit(&nq_wr_calls, 1, memory_order_relaxed);
+     if (hi <= lo || !atomic_load_explicit(&nq_writes_n, memory_order_acquire)) return;
++    uint64_t t0 = now_ns();
+     nq_receipt *need_buf[16];
+     nq_receipt **need = need_buf;
+     unsigned nneed = 0, cneed = 16;
+@@ -770,13 +795,27 @@ void nvn_queue_wait_range(uint64_t lo, uint64_t hi) {
+         if (r->published && r->fence > maxf) maxf = r->fence;
+         nq_put(r);
+         if (aborted) {
+-            for (unsigned k = i + 1; k < nneed; k++) nq_put(need[k]);
++            for (unsigned k = i + 1; k < nneed; k++) {
++                if (need[k]->published && need[k]->fence > maxf) maxf = need[k]->fence;
++                nq_put(need[k]);
++            }
+             break;
+         }
+     }
+     pthread_mutex_unlock(&nq_mu);
+     if (need != need_buf) free(need);
+-    if (maxf && maxf > mtl_completed_fence()) mtl_wait(maxf, UINT64_MAX);
++    uint64_t t1 = now_ns(), t2 = t1;
++    if (nneed) {
++        atomic_fetch_add_explicit(&nq_wr_pub_n, 1, memory_order_relaxed);
++        atomic_fetch_add_explicit(&nq_wr_pub_ns, t1 - t0, memory_order_relaxed);
++    }
++    if (maxf && maxf > mtl_completed_fence()) {
++        mtl_wait(maxf, UINT64_MAX);
++        t2 = now_ns();
++        atomic_fetch_add_explicit(&nq_wr_gpu_n, 1, memory_order_relaxed);
++        atomic_fetch_add_explicit(&nq_wr_gpu_ns, t2 - t1, memory_order_relaxed);
++    }
++    nq_wr_note_max(t2 - t0);
+ }
+ void nvn_queue_present_ref(uint64_t ticket) {
+     if(!ticket) return; pthread_mutex_lock(&nq_mu); ((nq_receipt *)(uintptr_t)ticket)->refs++; pthread_mutex_unlock(&nq_mu);
+diff --git a/dm/gfx/tests/t_invalidate_sync.m b/dm/gfx/tests/t_invalidate_sync.m
+index 1ba051e9..8f601fd3 100644
+--- a/dm/gfx/tests/t_invalidate_sync.m
++++ b/dm/gfx/tests/t_invalidate_sync.m
+@@ -4,7 +4,10 @@
+ //   so CPU readbacks observe them even without an explicit nvnSyncWait;
+ // - non-overlapping ranges and learned read-only compute SSBO inputs do not stall on held work;
+ // - a queue parked on an unsignaled CPU event does not deadlock InvalidateMappedRange, and once
+-//   the CPU signals the event, a follow-up InvalidateMappedRange waits and observes the write.
++//   the CPU signals the event, a follow-up InvalidateMappedRange waits and observes the write;
++// - a read waits for the command buffer that writes its range, not for the rest of the writer's
++//   submission: a write ahead of a parked wait in the same submission is waited for and observed,
++//   even when a later parked node writes the same range and appears earlier in nq_writes.
+ #include "game_profile.h"
+ #define nvn_game_fps nvn_game_fps_mtl_default
+ #include "../nvn/nvn_mtl.m"
+@@ -54,6 +57,23 @@ static void reset_cmd(void) {
+     ctl_cur += 0x2000;
+ }
+ 
++static id<MTLSharedEvent> g_gate;   // holds the Metal queue (cases 5 and 6)
++static void *release_gate_after_ms(void *arg) {
++    useconds_t ms = (useconds_t)(uintptr_t)arg;
++    usleep(ms * 1000u);
++    g_gate.signaledValue = 1;
++    return NULL;
++}
++
++static void *release_hold_then_gate(void *arg) {
++    (void)arg;
++    usleep(20 * 1000u);
++    nvn_queue_test_hold(0);
++    usleep(80 * 1000u);
++    g_gate.signaledValue = 1;
++    return NULL;
++}
++
+ static void *release_hold_after_ms(void *arg) {
+     useconds_t ms = (useconds_t)(uintptr_t)arg;
+     usleep(ms * 1000u);
+@@ -221,6 +241,84 @@ int main(void) { @autoreleasepool {
+     P(nvnMemoryPoolInvalidateMappedRange)(&pool, OUT_OFF, 256);
+     CHECK(u32_at(OUT_OFF)[0] == (0x33445566u ^ 0x5A5A5A5Au), "invalidate observes write after CPU signals event");
+ 
++    // 5. A write ahead of a wait in the same submission: the read waits for the command buffer that
++    //    writes its range, while the rest of the submission stays parked on an unsignaled CPU event.
++    //    The GPU is held by a shared-event gate, so the read must wait for that command buffer's fence:
++    //    with the submission's receipt (unpublished while parked) it gave up at once and read stale memory.
++    NVNevent later; P(nvnEventBuilderSetStorage)(&eb, &pool, EVENT_OFF + 64);
++    require(P(nvnEventInitialize)(&later, &eb), "second event initialized");
++    u32_at(EVENT_OFF + 64)[0] = 0;
++    u32_at(RO_OFF)[0] = 0x0BADF00Du;
++    u32_at(OUT_OFF)[0] = 0;
++    u32_at(OTHER_OFF)[0] = 0;
++    g_gate = [g_dev newSharedEvent];
++    require(g_gate != nil, "gate event created");
++    pthread_mutex_lock(&g_sub_mu); pthread_mutex_lock(&g_res_mu); [g_q4 waitForEvent:g_gate value:1]; pthread_mutex_unlock(&g_res_mu); pthread_mutex_unlock(&g_sub_mu);
++    reset_cmd();
++    P(nvnCommandBufferBeginRecording)(&cmd);
++    P(nvnCommandBufferBindProgram)(&cmd, &prog_copy, NVN_SHADER_STAGE_COMPUTE_BIT);
++    P(nvnCommandBufferBindStorageBuffer)(&cmd, NVN_SHADER_STAGE_COMPUTE, 0, ro_addr, 256);
++    P(nvnCommandBufferBindStorageBuffer)(&cmd, NVN_SHADER_STAGE_COMPUTE, 1, out_addr, 256);
++    P(nvnCommandBufferDispatchCompute)(&cmd, 1, 1, 1);
++    P(nvnCommandBufferWaitEvent)(&cmd, &later, NVN_EVENT_WAIT_MODE_EQUAL, 1);
++    P(nvnCommandBufferClearBuffer)(&cmd, base + OTHER_OFF, 64, 0x10203040u);
++    h = P(nvnCommandBufferEndRecording)(&cmd);
++    P(nvnQueueSubmitCommands)(&queue, 1, &h);
++    require(pthread_create(&rel, NULL, release_gate_after_ms, (void *)(uintptr_t)100) == 0, "gate release thread spawned");
++    t0 = now_ns();
++    P(nvnMemoryPoolInvalidateMappedRange)(&pool, OUT_OFF, 256);
++    uint64_t dt_head = (now_ns() - t0) / 1000000ull;
++    uint32_t head = u32_at(OUT_OFF)[0];   // read as the invalidate returns, before the gate thread is joined
++    pthread_join(rel, NULL);
++    CHECK(head == (0x0BADF00Du ^ 0x5A5A5A5Au), "a write ahead of a parked wait is observed after invalidate");
++    CHECK(dt_head >= 50 && dt_head < 2000, "the read waited for the held GPU, not for the parked rest of the submission");
++    CHECK(u32_at(OTHER_OFF)[0] == 0, "the rest of the submission is still parked");
++    P(nvnEventSignal)(&later, NVN_EVENT_SIGNAL_MODE_WRITE, 1);
++    P(nvnMemoryPoolInvalidateMappedRange)(&pool, OTHER_OFF, 64);
++    CHECK(u32_at(OTHER_OFF)[0] == 0x10203040u, "the rest of the submission runs once its event is signaled");
++
++    // 6. Overlapping write on BOTH sides of a parked CPU event wait, with swap-remove placing the
++    //    parked node's receipt ahead of the earlier node's receipt in nq_writes: aborting on the
++    //    parked receipt must still harvest the earlier node's published fence and wait for the GPU.
++    NVNevent later2; P(nvnEventBuilderSetStorage)(&eb, &pool, EVENT_OFF + 128);
++    require(P(nvnEventInitialize)(&later2, &eb), "third event initialized");
++    u32_at(EVENT_OFF + 128)[0] = 0;
++    // Leave one completed write in nq_writes[0] so pruning swaps the last entry (R2) ahead of R1.
++    P(nvnQueueFinish)(&queue);
++    reset_cmd();
++    P(nvnCommandBufferBeginRecording)(&cmd);
++    P(nvnCommandBufferClearBuffer)(&cmd, base + OTHER_OFF, 64, 0x22334455u);
++    h = P(nvnCommandBufferEndRecording)(&cmd);
++    P(nvnQueueSubmitCommands)(&queue, 1, &h);
++    P(nvnQueueFinish)(&queue);
++    u32_at(RO_OFF)[0] = 0x13572468u;
++    u32_at(OUT_OFF)[0] = 0;
++    g_gate = [g_dev newSharedEvent];
++    require(g_gate != nil, "second gate event created");
++    pthread_mutex_lock(&g_sub_mu); pthread_mutex_lock(&g_res_mu); [g_q4 waitForEvent:g_gate value:1]; pthread_mutex_unlock(&g_res_mu); pthread_mutex_unlock(&g_sub_mu);
++    nvn_queue_test_hold(1);
++    reset_cmd();
++    P(nvnCommandBufferBeginRecording)(&cmd);
++    P(nvnCommandBufferBindProgram)(&cmd, &prog_copy, NVN_SHADER_STAGE_COMPUTE_BIT);
++    P(nvnCommandBufferBindStorageBuffer)(&cmd, NVN_SHADER_STAGE_COMPUTE, 0, ro_addr, 256);
++    P(nvnCommandBufferBindStorageBuffer)(&cmd, NVN_SHADER_STAGE_COMPUTE, 1, out_addr, 256);
++    P(nvnCommandBufferDispatchCompute)(&cmd, 1, 1, 1);
++    P(nvnCommandBufferWaitEvent)(&cmd, &later2, NVN_EVENT_WAIT_MODE_EQUAL, 1);
++    P(nvnCommandBufferClearBuffer)(&cmd, out_addr, 64, 0x11223344u);
++    h = P(nvnCommandBufferEndRecording)(&cmd);
++    P(nvnQueueSubmitCommands)(&queue, 1, &h);
++    require(pthread_create(&rel, NULL, release_hold_then_gate, NULL) == 0, "hold-then-gate thread spawned");
++    t0 = now_ns();
++    P(nvnMemoryPoolInvalidateMappedRange)(&pool, OUT_OFF, 256);
++    uint64_t dt_overlap = (now_ns() - t0) / 1000000ull;
++    uint32_t head2 = u32_at(OUT_OFF)[0];
++    pthread_join(rel, NULL);
++    CHECK(head2 == (0x13572468u ^ 0x5A5A5A5Au), "abort on parked overlapping write still waits for earlier node's fence");
++    CHECK(dt_overlap >= 50 && dt_overlap < 2000, "overlapping read waited for held GPU before aborting parked tail");
++    P(nvnEventSignal)(&later2, NVN_EVENT_SIGNAL_MODE_WRITE, 1);
++    P(nvnMemoryPoolInvalidateMappedRange)(&pool, OUT_OFF, 256);
++    CHECK(u32_at(OUT_OFF)[0] == 0x11223344u, "parked overlapping write runs once its event is signaled");
++
+     P(nvnQueueFinish)(&queue);
+     CHECK(!mtl_last_commit_error(), "no GPU error");
+ 
+diff --git a/docs/reference/nvn-objects.md b/docs/reference/nvn-objects.md
+index dc3af461..70f1a876 100644
+--- a/docs/reference/nvn-objects.md
++++ b/docs/reference/nvn-objects.md
+@@ -1660,3 +1660,9 @@ The MKW NSP folder's `0400C3F00006E000-work/analysis/dirty-range-cache-20261117/
+   - Wire `nvnMemoryPoolInvalidateMappedRange` and `nvnBufferInvalidateMappedRange` to `nvn_queue_wait_range(lo, hi)`, which prunes completed entries, returns immediately when no unfinished overlapping GPU write exists, waits only on the specific overlapping writer receipts and their Metal fences when one does, and aborts without deadlocking if `nq_worker` is idle with all non-empty queues parked on unsignaled CPU events (`nq_parked_cpu`).
+ - **Check:** `make -C dm/gfx/tests GAME=<id> check_t_invalidate_sync` (`MTL_DEBUG_LAYER=1 DM_RES_CHECK=1`, `DM_NVN_SB_SNAP=0/1`, 22 checks each): covers sized and `size == 0` compute SSBO writes via pool and buffer invalidation, `CopyBufferToBuffer`, `ClearBuffer`, non-blocking fast paths for non-overlapping ranges and learned RO SSBO slots, and deadlock safety on a CPU-event-parked queue; plus `check_t_sb_snap`, `check_t_wait_event`, `check_t_queue_lifetime`, and `check_t_linear_readback`. Verified live on Donkey Kong Bananza Hilltop Layer (`Mac16,7` M4 Pro, `DM_UPSCALER=metalfx`): grass fills continuously across every visible cell (`shot_4480.png`, `shot_4640.png`) at 60.0 fps (`frame time p50 16.67 ms`, `acquire thread CPU 0.58 ms` vs `0.53 ms` baseline).
+ - **Found on:** [Donkey Kong Bananza](../../dm/games/040074A01BF12000/README.md) v458752 ([issue #4049](https://github.com/seedds/nxnative/issues/4049)).
++### A readback waited for the writer's whole submission
++- **Symptom:** a game that reads back a GPU-written buffer every frame through `nvnMemoryPoolInvalidateMappedRange` or `nvnBufferInvalidateMappedRange` loses frames in heavy scenes, while its own threads are mostly idle and the GPU has time to spare. Donkey Kong Bananza at full decoration distance (about 20,000 draws a frame) ran gameplay at 51-56 fps on an M3 Max, and dropped itself to 30 fps on late frames; the log's `readback waits` line showed 13-15 ms a frame in one call (8-11 ms waiting for a writer's translation, 4-5 ms for the GPU).
++- **Cause:** the wait of [CPU readbacks via InvalidateMappedRange race queued GPU writes](#cpu-readbacks-via-invalidatemappedrange-race-queued-gpu-writes) tracked each GPU write with its job's receipt, which `nq_worker` publishes only after the job's last node is committed. A reader waited for the rest of the writer's submission to be translated and for all of it to run on the GPU, not just for the command buffer that writes the range; with a later node parked on an unsignaled CPU event, the wait gave up and the read saw stale memory.
++- **Fix:** general, in `dm/gfx/nvn/nvn_queue.inc`: each command node with tracked writes gets its own receipt (`nq_node.wreceipt`), made when `nq_write_add` records its first write; the write ranges reference it, merge only within one node, and `nq_worker` publishes it with the fence of the Metal submission that encoded the node. When `nvn_queue_wait_range` aborts on a CPU-event-parked receipt, it still harvests fences from any remaining receipts in `need[]` that were already published. Bananza's readback then waits 3-5 ms for translation and about 1 ms for the GPU, and the same gameplay holds 58-60 fps. `hle_nvn.c` logs the wait every 300 frames: `[nvn] readback waits up to frame N (InvalidateMappedRange), per frame: calls, how many waited for a writer's translation (ms), for the GPU to run it (ms); longest call`.
++- **Check:** `check_t_invalidate_sync` cases 5 and 6: a submission writes a range, then waits on an unsignaled CPU event, with the GPU held by a shared-event gate (case 5: disjoint parked tail; case 6: overlapping parked tail reordered ahead of the earlier node via swap-remove); the read waits for the gate and sees the write while the rest of the submission stays parked. `regress.py check` on Donkey Kong Bananza, Mario Kart World and Ocarina of Time: no shader or interface change, no new red line; Bananza fps 53.1 → 58.8, frame p99 33.2 → 22.0 ms.
++- **Found on:** [Donkey Kong Bananza](../../dm/games/040074A01BF12000/README.md) v458752, after [#4049](https://github.com/seedds/nxnative/issues/4049).

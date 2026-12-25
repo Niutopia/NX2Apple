@@ -1,0 +1,310 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: seedds <seedds@gmail.com>
+Date: Fri, 18 Dec 2026 14:30:44 +0800
+Subject: [PATCH] rewriter/nso_match: share function lookup and aligned word
+ search
+
+Use the same searches for the Unity 2018 stream buffer and four
+game locators. Each locator keeps its own signatures, checks and
+patch actions.
+
+Cover unaligned and overlapping hits, the text limit, function ends
+and gaps in the unwind table. All 58 selected matcher, locator and
+rewrite key tests passed.
+
+(cherry picked from commit e365c135dfedec34908c63f1c6dea8ea2c053a05)
+
+Upstream-Status: backport e365c135dfed
+Reason: the TotK Ultrahand fix uses nso_match.locator_searches
+Issue: none
+
+---
+ dm/games/01002B00111A2000/patches.py | 21 ++-------------------
+ dm/games/0100453019AA8000/patches.py | 23 +++--------------------
+ dm/games/0100CE4010AAC000/patches.py | 21 ++-------------------
+ dm/games/0100D0400D27A000/patches.py | 21 ++-------------------
+ dm/tools/engine_patches.py           | 22 +++-------------------
+ dm/tools/nso_match.py                | 25 +++++++++++++++++++++++++
+ dm/tools/tests/test_nso_match.py     | 10 +++++++++-
+ 7 files changed, 46 insertions(+), 97 deletions(-)
+
+diff --git a/dm/games/01002B00111A2000/patches.py b/dm/games/01002B00111A2000/patches.py
+index cb5b8417..db2d22ca 100644
+--- a/dm/games/01002B00111A2000/patches.py
++++ b/dm/games/01002B00111A2000/patches.py
+@@ -1,9 +1,8 @@
+ # Hyrule Warriors: Age of Calamity (01002B00111A2000): the rewriter's patches of this game's own builds. dm/tools/patch_nso.py loads every profile's patches.py and applies those of a module's NSO build ID;
+ # CUTS, OBS and FRAME_STEP as described there ("Registered patches"). Patches of Nintendo SDK module builds are in dm/tools/sdk_patches.py
+-import bisect
+ import struct
+ from nso_asm import ADRP, B
+-from nso_match import MatchError
++from nso_match import MatchError, locator_searches
+ # Hyrule Warriors: Age of Calamity steps its game a fixed amount per update, from two 30 fps values. A KIDS task (main+0x166d980, on a KIDSTaskScheduler thread, once per update)
+ # waits until 1 / fps has passed since the last update (fps at time +0x30: 30 from a frame-rate object, main+0x166daa4; csinc at main+0x166db80) and then steps the game clock
+ # (system +0x3348, the step at +0x3350) by that object's step (x23 +0x34: 1/30 s times the game's timescale, a second time at +0x44, fps 30 at +0x48), not by the time that
+@@ -127,23 +126,7 @@ def stub(ctx, kids, nn_main, scene, block, device, rate=None, found=None):
+ 
+ def _locate_aoc_frame_step(module):
+     img, text_end = module.image, module.text_end
+-    starts = sorted(module.functions)
+-    ends = [module.functions[s] for s in starts]
+-
+-    def fn_of(addr):
+-        i = bisect.bisect_right(starts, addr) - 1
+-        if i >= 0 and starts[i] <= addr < ends[i]:
+-            return starts[i], ends[i]
+-        return None
+-
+-    def scan_words(pat_words):
+-        pat = struct.pack('<' + 'I' * len(pat_words), *pat_words)
+-        hits, pos = [], img.find(pat, 0, text_end)
+-        while pos >= 0:
+-            if pos % 4 == 0:
+-                hits.append(pos)
+-            pos = img.find(pat, pos + 1, text_end)
+-        return hits
++    fn_of, scan_words = locator_searches(module)
+ 
+     # 1. KIDS frame task: unique frame-rate wait check (`ldrb w8,[x27,#0xdc]; ldr w20,[x27,#0xc8]; str w8,[sp,#0xc]`)
+     # paired with step scaling (`ldr w8,[x23,#0x34]; str w8,[x19,#0x18]; ldr s0,[x23,#0x44]`) and KTGL device read.
+diff --git a/dm/games/0100453019AA8000/patches.py b/dm/games/0100453019AA8000/patches.py
+index 2920227e..34315577 100644
+--- a/dm/games/0100453019AA8000/patches.py
++++ b/dm/games/0100453019AA8000/patches.py
+@@ -1,13 +1,12 @@
+ # Xenoblade Chronicles X DE: changes to the game's own module, by NSO build ID.
+ # Nintendo SDK changes belong to dm/tools/sdk_patches.py.
+-import bisect
+ import struct
+ 
+ from loader_census import adrp
+ from monolith_fps import locate_interval_setter
+ from monolith_region import locate_compact_region_and_arena
+ from nso_asm import ADRP, B, LDRX
+-from nso_match import MatchError
++from nso_match import MatchError, locator_searches
+ 
+ 
+ def _bl_target(w, pc):
+@@ -32,24 +31,8 @@ def _adrp_add(img, pc):
+ 
+ 
+ def _locate_camera_step(module):
+-    img, text_end = module.image, module.text_end
+-    starts = sorted(module.functions)
+-    ends = [module.functions[s] for s in starts]
+-
+-    def fn_of(addr):
+-        i = bisect.bisect_right(starts, addr) - 1
+-        if i >= 0 and starts[i] <= addr < ends[i]:
+-            return starts[i], ends[i]
+-        return None
+-
+-    def scan_words(pat_words):
+-        pat = struct.pack('<' + 'I' * len(pat_words), *pat_words)
+-        hits, pos = [], img.find(pat, 0, text_end)
+-        while pos >= 0:
+-            if pos % 4 == 0:
+-                hits.append(pos)
+-            pos = img.find(pat, pos + 1, text_end)
+-        return hits
++    img = module.image
++    fn_of, scan_words = locator_searches(module)
+ 
+     # 1. clamped task step: unique 60 / interval -> scvtf -> fdiv s9 -> bl elapsed_sec -> fadd s1, s9, s9 -> fmov s2, #30.
+     cs_sig = (0x52800789, 0x1ac80d28, 0x1e220108, 0xb9000fe8, 0x1e281809, 0xbd0013e9)
+diff --git a/dm/games/0100CE4010AAC000/patches.py b/dm/games/0100CE4010AAC000/patches.py
+index 65f4ddc8..c9cb1333 100644
+--- a/dm/games/0100CE4010AAC000/patches.py
++++ b/dm/games/0100CE4010AAC000/patches.py
+@@ -1,9 +1,8 @@
+ """Keep the CFlat gameplay loop at 30 Hz when Unity renders at 60 fps."""
+-import bisect
+ import struct
+ 
+ from nso_asm import ADDI, ADRP, B, BEQ, BL, CBNZW, LDP, LDP_POST, STP, STP_PRE
+-from nso_match import MatchError
++from nso_match import MatchError, locator_searches
+ 
+ 
+ def _b_or_bl(w, pc):
+@@ -18,24 +17,8 @@ def _b_or_bl(w, pc):
+ 
+ def _locate_cflat_timing(module):
+     img, text_end = module.image, module.text_end
+-    starts = sorted(module.functions)
+-    ends = [module.functions[s] for s in starts]
+     words = memoryview(img)[:text_end // 4 * 4].cast('I')
+-
+-    def fn_of(addr):
+-        i = bisect.bisect_right(starts, addr) - 1
+-        if i >= 0 and starts[i] <= addr < ends[i]:
+-            return starts[i], ends[i]
+-        return None
+-
+-    def scan_words(pat_words):
+-        pat = struct.pack('<' + 'I' * len(pat_words), *pat_words)
+-        hits, pos = [], img.find(pat, 0, text_end)
+-        while pos >= 0:
+-            if pos % 4 == 0:
+-                hits.append(pos)
+-            pos = img.find(pat, pos + 1, text_end)
+-        return hits
++    fn_of, scan_words = locator_searches(module)
+ 
+     # 1. PadController.UpdatePad -> unique wrapper `b UpdatePad` -> caller CFlatEngine.Update +0xac (`ldr x0,[x19,#0x50]`).
+     pad_tails = scan_words((0xb900017f, 0x2a080148, 0xb9000128, 0x3940b268, 0x34fffe28, 0xf9001274))
+diff --git a/dm/games/0100D0400D27A000/patches.py b/dm/games/0100D0400D27A000/patches.py
+index 685698d5..d4714cc5 100644
+--- a/dm/games/0100D0400D27A000/patches.py
++++ b/dm/games/0100D0400D27A000/patches.py
+@@ -1,10 +1,9 @@
+ """Romancing SaGa 3's frame-counted script and transition timers at 60 fps."""
+ 
+-import bisect
+ import struct
+ 
+ from nso_asm import ADRP, B, BL, CBNZW, LDP, LDP_POST, LDRX, STP, STP_PRE
+-from nso_match import MatchError
++from nso_match import MatchError, locator_searches
+ 
+ 
+ def _b_or_bl(w, pc):
+@@ -36,24 +35,8 @@ def _decode_adrp_ldr(img, pc):
+ 
+ def _locate_script_and_transition_timing(module):
+     img, text_end = module.image, module.text_end
+-    starts = sorted(module.functions)
+-    ends = [module.functions[s] for s in starts]
+     words = memoryview(img)[:text_end // 4 * 4].cast('I')
+-
+-    def fn_of(addr):
+-        i = bisect.bisect_right(starts, addr) - 1
+-        if i >= 0 and starts[i] <= addr < ends[i]:
+-            return starts[i], ends[i]
+-        return None
+-
+-    def scan_words(pat_words):
+-        pat = struct.pack('<' + 'I' * len(pat_words), *pat_words)
+-        hits, pos = [], img.find(pat, 0, text_end)
+-        while pos >= 0:
+-            if pos % 4 == 0:
+-                hits.append(pos)
+-            pos = img.find(pat, pos + 1, text_end)
+-        return hits
++    fn_of, scan_words = locator_searches(module)
+ 
+     # 1. ScriptDrive.Update: contains 999999 cap, two countdowns, virtual frame increment, Process1Step, ActionVM loop, and EventUtil.UpdateFade.
+     sd_hits = []
+diff --git a/dm/tools/engine_patches.py b/dm/tools/engine_patches.py
+index fe5e5d7e..1f935622 100644
+--- a/dm/tools/engine_patches.py
++++ b/dm/tools/engine_patches.py
+@@ -9,7 +9,7 @@ import struct
+ import nso_asm
+ from loader_census import adrp, got_values, ldr64
+ from monolith_fps import locate_interval_setter
+-from nso_match import Function, MatchError
++from nso_match import Function, MatchError, locator_searches
+ 
+ 
+ def check_redengine_va_reserve(module, start):
+@@ -1300,24 +1300,8 @@ def locate_monolith_region_lock_s2(module):
+ 
+ def locate_unity_2018_threaded_stream_buffer(module):
+     """Locate Unity 2018 ThreadedStreamBuffer's four handshake functions structurally across Unity 2018.3/2018.4 variants."""
+-    img, text_end = module.image, module.text_end
+-    starts = sorted(module.functions)
+-    ends = [module.functions[s] for s in starts]
+-
+-    def fn_of(addr):
+-        i = bisect.bisect_right(starts, addr) - 1
+-        if i >= 0 and starts[i] <= addr < ends[i]:
+-            return starts[i], ends[i]
+-        return None
+-
+-    def scan_words(pat_words):
+-        pat = struct.pack('<' + 'I' * len(pat_words), *pat_words)
+-        hits, pos = [], img.find(pat, 0, text_end)
+-        while pos >= 0:
+-            if pos % 4 == 0:
+-                hits.append(pos)
+-            pos = img.find(pat, pos + 1, text_end)
+-        return hits
++    img = module.image
++    fn_of, scan_words = locator_searches(module)
+ 
+     # 1. reader going to sleep: spin 999 iterations, then stlr "reader sleeping" (+0x118) + ldr write_pos (+0x80).
+     fn1_hits = scan_words((0x91046268, 0x889ffd19, 0x91020268, 0xb9400108))
+diff --git a/dm/tools/nso_match.py b/dm/tools/nso_match.py
+index cc8a84b7..16c27249 100644
+--- a/dm/tools/nso_match.py
++++ b/dm/tools/nso_match.py
+@@ -22,6 +22,7 @@ It returns the operands for the stub or raises MatchError before any site is wri
+ No fuzzy matching or guessed function boundaries; every locator finds exactly one place
+ with its assumptions checked, or none.
+ """
++import bisect
+ import hashlib
+ import json
+ import struct
+@@ -69,6 +70,30 @@ def _pc_relative(w):
+     return _relative(w) or w & 0x1f000000 == 0x10000000 or w & 0x3b000000 == 0x18000000
+ 
+ 
++def locator_searches(module):
++    """Return a function bounds lookup and an aligned instruction search for this module's text."""
++    img, text_end = module.image, module.text_end
++    starts = sorted(module.functions)
++    ends = [module.functions[s] for s in starts]
++
++    def fn_of(addr):
++        i = bisect.bisect_right(starts, addr) - 1
++        if i >= 0 and starts[i] <= addr < ends[i]:
++            return starts[i], ends[i]
++        return None
++
++    def scan_words(pat_words):
++        pat = struct.pack('<' + 'I' * len(pat_words), *pat_words)
++        hits, pos = [], img.find(pat, 0, text_end)
++        while pos >= 0:
++            if pos % 4 == 0:
++                hits.append(pos)
++            pos = img.find(pat, pos + 1, text_end)
++        return hits
++
++    return fn_of, scan_words
++
++
+ class Image:
+     def __init__(self, image, text_end):
+         from capstone import Cs, CS_ARCH_ARM64, CS_MODE_ARM
+diff --git a/dm/tools/tests/test_nso_match.py b/dm/tools/tests/test_nso_match.py
+index 15af5a29..354f67a3 100644
+--- a/dm/tools/tests/test_nso_match.py
++++ b/dm/tools/tests/test_nso_match.py
+@@ -23,7 +23,7 @@ from unittest.mock import patch
+ TOOLS = Path(__file__).resolve().parents[1]
+ sys.path.insert(0, str(TOOLS))
+ from nso_asm import ADRP, ADDI, B, NOP
+-from nso_match import Image, MatchError, resolve, validate
++from nso_match import Image, MatchError, locator_searches, resolve, validate
+ 
+ MOV = 0xaa1703e0  # mov x0, x23
+ ADD = 0x914012e0  # add x0, x23, #0x4000
+@@ -101,6 +101,14 @@ class Matching(unittest.TestCase):
+         self.original = image({0x100: caller(0x100, 0x500), 0x500: [0xd2800020, RET]})
+         self.rule = Image(self.original, 0x2000).recipe(0x108, 'e00317aa', 'e0124091', 'heap')
+ 
++    def test_locator_searches(self):
++        module = SimpleNamespace(image=b'\xff' + bytes(23), text_end=20, functions={12: 20, 4: 8})
++        fn_of, scan_words = locator_searches(module)
++        # The first byte match is unaligned. Aligned matches overlap, including one in the unwind gap.
++        self.assertEqual(scan_words((0, 0)), [4, 8, 12])
++        self.assertEqual([fn_of(pc) for pc in (0, 4, 8, 12, 16, 20)],
++                         [None, (4, 8), None, (12, 20), (12, 20), None])
++
+     def test_relocated_function_callee_and_data_addresses(self):
+         new = image({0x800: caller(0x800, 0x1200, 0x2980), 0x1200: [0xd2800020, RET]})
+         before = bytes(new)

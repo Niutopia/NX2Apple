@@ -1,0 +1,392 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: seedds <seedds@gmail.com>
+Date: Thu, 17 Dec 2026 02:19:43 +0800
+Subject: [PATCH] gfx/nvn: make InvalidateMappedRange GPU wait opt-in per
+ profile (#4146)
+
+Since 156745813 (#4049), nvnMemoryPoolInvalidateMappedRange and
+nvnBufferInvalidateMappedRange tracked pending GPU writes and blocked on
+overlapping fences so Donkey Kong Bananza's unsynchronized
+readSelectedCells readback observed async compute queue q=8's writes. In
+NVN, however, InvalidateMappedRange is strictly a non-blocking CPU cache
+invalidate (DC IVAC). Turning it into a blocking GPU wait serialized
+single-command-buffer games that invalidate double-buffered GPU-written
+SSBOs without expecting a GPU stall: Tears of the Kingdom (#4146)
+stalled 5-6 ms/frame on M4 Pro (~2M ModuleSystemWorker spin-yields per
+300 frames, +2.6x CPU power, +1.5-2.6 ms GPU p50) and dropped 22-44/300
+frames on MacBook Air M4, while Ocarina of Time still paid ~3 ms/frame
+even after per-node receipts (#4114).
+
+- Add profile key invalidate_wait (on/off, default off; emits
+  DM_GAME_INVALIDATE_WAIT in dm/games/game.py without affecting shader
+  library input digests) and enable invalidate_wait on for Donkey Kong
+  Bananza (040074A01BF12000).
+- Gate nvn_queue_wait_range and submit-time write-range tracking in
+  dm/gfx/nvn/nvn_queue.inc on nq_invalidate_wait_on()
+  (DM_NVN_INVALIDATE_WAIT=0/1 overrides, default DM_GAME_INVALIDATE_WAIT),
+  keeping read-only compute snapshots (DM_NVN_SB_SNAP) unchanged.
+- Extend t_invalidate_sync.m and dm/gfx/tests/Makefile to cover both
+  default non-blocking behavior (DM_NVN_INVALIDATE_WAIT=0, zero tracked
+  writes) and opt-in synchronization (DM_NVN_INVALIDATE_WAIT=1), and
+  update docs/reference/nvn-objects.md, dm/games/README.md,
+  dm/tools/docs_patches.py, docs/agents/game-patches.md, and game notes.
+
+Checked on Apple M4 Pro (macOS 27.3): check_t_invalidate_sync (35/35
+with DM_NVN_INVALIDATE_WAIT=1 SB_SNAP=1/0, 15/15 with
+DM_NVN_INVALIDATE_WAIT=0, plus env-less profile-default runs 15/15 on
+0400F2C0115B6001 and 35/35 on 040074A01BF12000), check_t_wait_event
+(115/115 x2), check_t_queue_lifetime (49/49 x2), test_game*.py (16/16),
+test_docs.py (10/10), lint_c.py tidy (hle_nvn.c, 0 above baseline),
+dmhost --check-tables (0400F2C0115B6001 and 040074A01BF12000), live
+Tears of the Kingdom Switch 2 Edition handheld verification (0 ms wait,
+60.0 fps, p95 17.32-17.44 ms, CPU 1.65-1.81 W vs 4.51-4.67 W on
+9d468015c, 0 RED), and regress.py check --quick on Super Mario Bros.
+Wonder (010015100B514000: 16268/16268 shaders unchanged, 0 new RED,
+59.5 fps, p99 17.06 ms).
+
+Co-authored-by: Luigi32 <118860838+luigiaceto@users.noreply.github.com>
+(cherry picked from commit d6e073767f266afe5613bd175dd8c08b8ff9d444)
+
+Upstream-Status: backport d6e073767f26
+Reason: TotK judders at 60 fps while InvalidateMappedRange waits on every CPU readback; the wait becomes a per-game profile key
+Issue: seedds/nxnative#4146
+
+---
+ dm/games/0100F2C0115B6000/README.md |  1 +
+ dm/games/040074A01BF12000/README.md |  2 ++
+ dm/games/040074A01BF12000/game.tsv  |  4 +++
+ dm/games/README.md                  |  1 +
+ dm/games/game.py                    |  3 ++
+ dm/gfx/nvn/nvn_queue.inc            | 45 +++++++++++++++++--------
+ dm/gfx/tests/Makefile               |  7 ++--
+ dm/gfx/tests/t_invalidate_sync.m    | 52 ++++++++++++++++++++++++++---
+ dm/tools/docs_patches.py            |  2 ++
+ docs/reference/nvn-objects.md       | 10 +++---
+ 10 files changed, 102 insertions(+), 25 deletions(-)
+
+diff --git a/dm/games/0100F2C0115B6000/README.md b/dm/games/0100F2C0115B6000/README.md
+index f649de77..c28e3128 100644
+--- a/dm/games/0100F2C0115B6000/README.md
++++ b/dm/games/0100F2C0115B6000/README.md
+@@ -100,6 +100,7 @@ Game-specific findings. The general host changes they led to are listed under [F
+ 
+ - The host can pass fractional time to the game clock and supply its integer fade readers with the whole ticks each frame spans. [Fractional game time between whole-vsync holds](../../../docs/reference/frame-rate.md#fractional-game-time-between-whole-vsync-holds)
+ 
++- [CPU readbacks via InvalidateMappedRange race queued GPU writes](../../../docs/reference/nvn-objects.md#cpu-readbacks-via-invalidatemappedrange-race-queued-gpu-writes) ([issue #4146](https://github.com/seedds/nxnative/issues/4146)): global `InvalidateMappedRange` GPU waiting (`156745813`) stalled Tears of the Kingdom's single-node graphics submissions for 5–6 ms/frame on M4 Pro (triggering ~2M `ModuleSystemWorker` spin-yields/300 frames, +1.8–2.1 W CPU, +1.9–2.6 ms GPU p50) and caused constant judder on MacBook Air M4 (`16.6 → 18.9 ms` p50, `22–44/300` dropped frames); resolved by making `invalidate_wait` opt-in (`off` by default). **Open:** reporter retest on Switch 1 1.4.3 / MacBook Air M4.
+ - [A cold build spends half a minute on the c1 and uniform extent tables](../../../docs/reference/packing.md#a-cold-build-spends-half-a-minute-on-the-c1-and-uniform-extent-tables) (2026-11-17): 33 s of its 507 s cold Mac shader build, 10.5 s now (resolved).
+ - [One compile for a vertex shader's libraries](../../../docs/reference/shaders.md#one-compile-for-a-vertex-shaders-libraries): 14,549 of its 14,766 vertex shaders come from a unit (2026-11-17); 26 drew bit-identical on the GPU. Its capture entries now call the body (2026-11-21): `0ef972796032c959`'s `main0_gs` gives other low bits in Metal's relaxed math only (186 words of 18 of 6,000 random vertices, by up to 1,778 units in the last place, where relaxed math alone moves the plain source's by up to 1,865,292), and every one of its 14,766 vertex shaders is the same program by its text. The game has no geometry, hull or domain shader, so it never draws with `main0_gs`.
+ - [The split shader tables differ from a game profile's](../../../docs/reference/packing.md#the-split-shader-tables-differ-from-a-game-profiles): the `main` duplicate-selection mismatch is resolved, 2026-11-17, with the registered shader identities preserved.
+diff --git a/dm/games/040074A01BF12000/README.md b/dm/games/040074A01BF12000/README.md
+index 30cc5143..8ec140a7 100644
+--- a/dm/games/040074A01BF12000/README.md
++++ b/dm/games/040074A01BF12000/README.md
+@@ -46,6 +46,7 @@ If the default bundle ID is unavailable to your team, add `--bundle-id` with an
+ | `sys_resource 0x0` | [`game.tsv`](game.tsv) | the NPDM declares no system resource: virtual address memory off, the game sets a heap. Without the key the host answers 32 MB, and the SDK's VammManager then maps memory up front (GetInfo 0x21) |
+ | `app_pool 0x240000000`, `mem_reserve 0x270000000` | `game.tsv` | the Switch 2 leaves games 9 GB of its 12 GB (not measured here); with a Switch 1 pool (3.2 GB) the game's heaps did not fit: `AudioSystemHeap` creation returned null (`main+0x564b48`) |
+ | `romfs_marker System/Resource/ResourceSizeTable.Product.rsizetable.zs` | `game.tsv` | a file every version has |
++| `invalidate_wait on` | `game.tsv` | `readSelectedCells` invalidates and reads double-buffered `SsboSelectedCells` (~2.8 ms after `Submit`) without `nvnSyncWait`, racing `nq_worker`'s translation of async compute queue `q=8` ([CPU readbacks via InvalidateMappedRange race queued GPU writes](../../../docs/reference/nvn-objects.md#cpu-readbacks-via-invalidatemappedrange-race-queued-gpu-writes), [issue #4049](https://github.com/seedds/nxnative/issues/4049)) |
+ 
+ Render conditions, which the host evaluates for every game ([Conditional rendering evaluated at replay](../../../docs/reference/rendering.md#conditional-rendering-evaluated-at-replay); until 2026-11-12 the profile key `render_cond`): agl's render buffer binding wraps its clears in render conditions (`SetRenderEnableConditional` at `main+0x12798c`, before the `ClearColor` at `main+0x1279d4`); drawn unconditionally, a clear-only rebinding of the composite target right after the composite draw wiped it before the upscaler read it, and every gameplay frame was black.
+ 
+@@ -112,6 +113,7 @@ Each step below stopped the boot before its fix:
+ ## Found on this game
+ 
+ - [CPU readbacks via InvalidateMappedRange race queued GPU writes](../../../docs/reference/nvn-objects.md#cpu-readbacks-via-invalidatemappedrange-race-queued-gpu-writes): Hilltop Layer `ModelCluster` grass loaded patchily and stayed bare at sharp cell boundaries until entered because `readSelectedCells` (`main+0x11a7e0`) invalidated and read double-buffered `SsboSelectedCells` (~2.8 ms after `Submit`) while `7516216f8dcdb9e1_b` on async compute queue `q=8` was still queued in `nq_worker` or running on Metal ([issue #4049](https://github.com/seedds/nxnative/issues/4049)). Resolved.
++- [CPU readbacks via InvalidateMappedRange race queued GPU writes](../../../docs/reference/nvn-objects.md#cpu-readbacks-via-invalidatemappedrange-race-queued-gpu-writes): Hilltop Layer `ModelCluster` grass loaded patchily and stayed bare at sharp cell boundaries until entered because `readSelectedCells` (`main+0x11a7e0`) invalidated and read double-buffered `SsboSelectedCells` (~2.8 ms after `Submit`) while `7516216f8dcdb9e1_b` on async compute queue `q=8` was still queued in `nq_worker` or running on Metal ([issue #4049](https://github.com/seedds/nxnative/issues/4049)); gated behind `invalidate_wait on` so other games keep non-blocking NVN semantics ([issue #4146](https://github.com/seedds/nxnative/issues/4146)). Resolved.
+ - [A readback waited for the writer's whole submission](../../../docs/reference/nvn-objects.md#a-readback-waited-for-the-writers-whole-submission): after #4049's fix, `readSelectedCells` blocked the game thread 13-15 ms a frame at full decoration distance (gameplay 51-56 fps on an M3 Max, with the game's own drops to 30); with a receipt per command buffer it waits 4-6 ms and gameplay holds 58-60 fps. Resolved.
+ - [Storage buffers bound with size 0](../../../docs/reference/nvn-objects.md#storage-buffers-bound-with-size-0): Forest Layer large red vines drew without thorns and Forest/Hilltop `ModelCluster` surface foliage disappeared after `b8604e3ce` routed `size == 0` `NVN_RB_SBUFP` bindings (`SsboSelectedCells` in `alModelClusterVisibilityCellSelector`, `7516216f8dcdb9e1_b`) to `dummy_buf()` ([issue #4003](https://github.com/seedds/nxnative/issues/4003)). Resolved.
+ - [The 120 Hz link shifts cadence after ~100 s in ProMotion fullscreen](../../../docs/reference/frame-rate.md#the-120-hz-link-shifts-cadence-after-100-s-in-promotion-fullscreen): M2 Max (macOS 27.2.1, [issue #3816](https://github.com/seedds/nxnative/issues/3816)) dropped to `53.3–56.0 fps` (`29.17 ms` every 6–11 frames) after `~70–110 s` on the 120 Hz link; bypassing `CAMetalDisplayLink` (`DM_PRESENT_LINK=0`) held `59.62 fps` over 8.7 min with 0 episodes and 11× fewer dropped frames. Now automatic for plain 60/30 fps in kept VRR fullscreen.
+diff --git a/dm/games/040074A01BF12000/game.tsv b/dm/games/040074A01BF12000/game.tsv
+index ba20aac1..7dde6cdb 100644
+--- a/dm/games/040074A01BF12000/game.tsv
++++ b/dm/games/040074A01BF12000/game.tsv
+@@ -33,6 +33,10 @@ app_pool	0x240000000
+ # asks GetInfo 0x21, which Switch 1 kernels do not have, for the size to map up front)
+ sys_resource	0x0
+ 
++# ---- Graphics ----
++# readSelectedCells invalidates and reads double-buffered SsboSelectedCells ~2.8 ms after Submit without nvnSyncWait, racing nq_worker's translation of async compute queue q=8 (#4049)
++invalidate_wait	on
++
+ # ---- Shader split (shader_split.py) ----
+ shader_groups	/Shader/=shader /Effect/=effect /UI/=layout
+ shader_note	Donkey Kong Bananza shaders
+diff --git a/dm/games/README.md b/dm/games/README.md
+index d691cf3c..dfe76561 100644
+--- a/dm/games/README.md
++++ b/dm/games/README.md
+@@ -743,6 +743,7 @@ Run `python3 dm/tools/docs_games.py` after changing `fps_target`, `fps_max`, `pr
+ | `perf_mode` | `follow` (the default): the performance mode follows the operation mode (Boost docked, Normal handheld); `boost`: Boost whatever the operation mode (`hle_oe.c`), a combination a Switch 1 never reports, so a profile choice. Rhythm Heaven Groove plays handheld with Boost: docked means a TV to the game, which then asks for a latency calibration, and only Boost gives its 1920x1080 draw size (handheld Normal draws 1280x720) |
+ | `pad_layout` | The iPhone virtual gamepad's mode on first launch: `simple` (default) and `full` both start with the unified touch gamepad (left stick, D-pad, right stick, L3 / R3, A/B/X/Y, shoulders, − / +, each toggleable in **Touch controls**), and `touch` starts in **Tap** mode (no control but the menu button: every touch goes to the game's touch screen; needs `op_mode handheld`, Balatro). The in-game gear menu toggles **Tap** in handheld mode and customizes touch controls, and the app remembers the player's choices (`DmGamepad.m`) |
+ | `tex_dirty_upload` | `on` / `off` (the default): a registered texture whose pages the CPU writes after `nvnTextureInitialize` without any NVN flush is uploaded as well (its pages are write-protected at registration, checked on first use; `nvn_ft_written` in `hle_nvn.c`). Tears of the Kingdom fills its ASTC terrain material arrays this way; without it the cave is magenta. FINAL FANTASY TACTICS - The Ivalice Chronicles loads its UI textures straight into CPU-uncached pools, which need no flush, after creating them; without this key its screen stays black. The Great Ace Attorney Chronicles copies every texture into a CPU-cached pool after creating it and never flushes (its `main` has no cache maintenance at all): black too. The Legend of Zelda: Ocarina of Time writes its terrain tiles' height, blend and hole maps this way, and without it has holes in the ground (flushed textures already upload for every game via `DM_NVN_FLUSH_UPLOAD`, default 1) |
++| `invalidate_wait` | `on` / `off` (the default): `nvnMemoryPoolInvalidateMappedRange` and `nvnBufferInvalidateMappedRange` wait for overlapping queued GPU writes (`nvn_queue.inc`; `DM_NVN_INVALIDATE_WAIT=0/1` overrides). Off by default because in NVN `InvalidateMappedRange` is strictly a non-blocking CPU cache invalidate, and waiting globally stalls games that invalidate GPU-written ranges inside graphics submissions (Tears of the Kingdom [#4146](https://github.com/seedds/nxnative/issues/4146), Ocarina of Time). Enabled on Donkey Kong Bananza (`040074A01BF12000`), whose unsynchronized `readSelectedCells` readback races `nq_worker`'s translation of async compute queue `q=8` ([CPU readbacks via InvalidateMappedRange race queued GPU writes](../../docs/reference/nvn-objects.md#cpu-readbacks-via-invalidatemappedrange-race-queued-gpu-writes)) |
+ | `shader_key_skip` | `<offset>+<length>` (none by default): control-section bytes every shader key hashes as zeros, in `shader_split.py` (`key_ctl`) and the host (`hle_nvn.c` `keys_hash`), for an engine that shares one control section among shaders that differ only there. Batman: Arkham Knight: `0x770+0x78`, GLSLC's compile information (+0x778..+0x791 and +0x7d0..+0x7e7); without it the game asks for shaders the map does not have, each the control section of one record with the code area of another. It must stay clear of `+0x700..+0x75f`, which the tools read; it is a shader chain input, as every `shader_*` key |
+ | `shader_groups`, `shader_note` | `shader_split.py` source groups and the map header note (Engage: `engine` for `data.unity3d` and `Resources/`, `assets` for the Addressables bundles). Both are shader inputs, the note too: changing either one, even by a word, builds every shader of the game again. Keep them as they are when a provisional profile moves into `dm/games` |
+ 
+diff --git a/dm/games/game.py b/dm/games/game.py
+index ffaaf42a..538db338 100644
+--- a/dm/games/game.py
++++ b/dm/games/game.py
+@@ -258,6 +258,8 @@ def header_one(g):
+     if tdu not in ('on', 'off'): sys.exit(f'{g.id}: tex_dirty_upload must be on or off: {tdu}')
+     tbc = g.get('tex_bc_cpu', 'off')   # decode BC-compressed textures on the CPU when the GPU has no BC support (A15/A16 and older; nvn_mtl.m uses nvn_bcdec.c): on / off
+     if tbc not in ('on', 'off'): sys.exit(f'{g.id}: tex_bc_cpu must be on or off: {tbc}')
++    iw = g.get('invalidate_wait', 'off')   # InvalidateMappedRange waits for overlapping queued GPU writes (nvn_queue.inc; DM_NVN_INVALIDATE_WAIT overrides): on / off
++    if iw not in ('on', 'off'): sys.exit(f'{g.id}: invalidate_wait must be on or off: {iw}')
+     if g.get('tex_dyn_slots', ''): print(f'{g.id}: tex_dyn_slots is ignored: the translator proves dynamic c2 buffer-texture slot arrays per shader', file=sys.stderr)   # a profile written before the key went (a build folder's derived one)
+     if g.get('vconv_range', ''): print(f'{g.id}: vconv_range is ignored: CPU vertex conversion runs only over the vertices each draw reads for every game (DM_NVN_VCONV_RANGE=0 turns it off)', file=sys.stderr)
+     if g.get('mem_map_limit', ''): print(f'{g.id}: mem_map_limit is ignored: MapPhysicalMemory enforces the application pool for every game (DM_MEM_MAP_LIMIT=0 turns it off)', file=sys.stderr)
+@@ -333,6 +335,7 @@ def header_one(g):
+          f'#define DM_GAME_SHADER_KEY_SKIP_OFF {sko:#x}', f'#define DM_GAME_SHADER_KEY_SKIP_LEN {skl:#x}',
+          f'#define DM_GAME_TEX_DIRTY_UPLOAD {int(tdu == "on")}',
+          f'#define DM_GAME_TEX_BC_CPU {int(tbc == "on")}',
++         f'#define DM_GAME_INVALIDATE_WAIT {int(iw == "on")}',
+          f'#define DM_GAME_UPSCALER_KEYS {q(",".join(ups))}', f'#define DM_GAME_UPSCALER_N {len(ups)}',
+          *([f'#define DM_GAME_NVN_API_MAJOR {api.split(".")[0]}', f'#define DM_GAME_NVN_API_MINOR {api.split(".")[1]}'] if g.get('device_api', '') else []),   # without the key: by the SDK version (hle_nvn.c nvn_api)
+          '']
+diff --git a/dm/gfx/nvn/nvn_queue.inc b/dm/gfx/nvn/nvn_queue.inc
+index d12ce018..962b9856 100644
+--- a/dm/gfx/nvn/nvn_queue.inc
++++ b/dm/gfx/nvn/nvn_queue.inc
+@@ -100,8 +100,20 @@ static void nq_buf_take(nq_node *n) {
+ }
+ static int nq_test_held;   // nvn_queue_test_hold: replay takes no queued work while set (unit tests only)
+ static int nq_parked_cpu;  // 1 only while nq_worker is idle with every non-empty queue waiting on a CPU-signaled event
+-// Pending GPU-written guest address ranges [lo, hi) paired with their submitting job's receipt.
+-// Pruned lazily as Metal completes fences; lets InvalidateMappedRange wait only for overlapping unfinished GPU writes.
++// Pending GPU-written guest address ranges [lo, hi) paired with their writing node's receipt.
++// Opt-in via profile key invalidate_wait (DM_NVN_INVALIDATE_WAIT overrides): in NVN, InvalidateMappedRange is a
++// non-blocking CPU cache invalidate, so waiting is off by default and enabled only for games whose unsynchronized
++// readbacks race nq_worker translation (Donkey Kong Bananza #4049).
++static int nq_invalidate_wait_on(void) {
++    static _Atomic int on = -1;
++    int v = atomic_load_explicit(&on, memory_order_relaxed);
++    if (__builtin_expect(v < 0, 0)) {
++        const char *e = getenv("DM_NVN_INVALIDATE_WAIT");
++        v = (e && *e) ? (atoi(e) != 0) : DM_GAME_INVALIDATE_WAIT;
++        atomic_store_explicit(&on, v, memory_order_relaxed);
++    }
++    return v;
++}
+ static nq_write *nq_writes;
+ static unsigned nq_writes_len, nq_writes_cap;
+ static _Atomic unsigned nq_writes_n;
+@@ -523,7 +535,7 @@ static void nq_writes_publish_locked(nq_job *j) {
+     atomic_store_explicit(&nq_writes_n, nq_writes_len, memory_order_release);
+     free(j->writes); j->writes = NULL; j->nwrites = j->cwrites = 0;
+ }
+-static inline void nq_track_rec(nq_job *j, nq_node *n, const uint8_t *p, op_hdr h, int sbq) {
++static inline void nq_track_rec(nq_job *j, nq_node *n, const uint8_t *p, op_hdr h, int sbq, int track_w) {
+     if (h.op == OP_BIND_SSBO) {
+         if (!j->cs || h.size < 8 + sizeof(p_bind_buf)) return;
+         p_bind_buf b; memcpy(&b, p + 8, sizeof b);
+@@ -537,9 +549,11 @@ static inline void nq_track_rec(nq_job *j, nq_node *n, const uint8_t *p, op_hdr
+         p_dispatch dp; memcpy(&dp, p + 8, sizeof dp);
+         if (!dp.ind && (!dp.x || !dp.y || !dp.z)) return;
+         if (!j->cs->ssbo_bound) return;
++        int do_sbq = sbq && !j->waits;
++        if (!do_sbq && !track_w) return;
+         uint32_t ro = 0, wr = 0;
+         mtl_cs_sb_masks(j->cs->prog, &ro, &wr);
+-        if (sbq && !j->waits) {
++        if (do_sbq) {
+             for (uint32_t m = ro & j->cs->ssbo_bound; m; m &= m - 1) {
+                 const p_bind_buf *b = &j->cs->ssbo[__builtin_ctz(m)];
+                 if (!b->addr || !b->size) continue;
+@@ -547,10 +561,14 @@ static inline void nq_track_rec(nq_job *j, nq_node *n, const uint8_t *p, op_hdr
+                 mtl_sbq_take(n->sbq, b->addr, b->size);
+             }
+         }
+-        for (uint32_t wm = (uint32_t)j->cs->ssbo_bound & wr; wm; wm &= wm - 1) {
+-            const p_bind_buf *b = &j->cs->ssbo[__builtin_ctz(wm)];
+-            if (b->addr) nq_write_add(j, n, b->addr, b->size);
++        if (track_w) {
++            for (uint32_t wm = (uint32_t)j->cs->ssbo_bound & wr; wm; wm &= wm - 1) {
++                const p_bind_buf *b = &j->cs->ssbo[__builtin_ctz(wm)];
++                if (b->addr) nq_write_add(j, n, b->addr, b->size);
++            }
+         }
++    } else if (!track_w) {
++        return;
+     } else if (h.op == OP_COPY_B2B) {
+         if (h.size < 32) return;
+         uint64_t dst, sz; memcpy(&dst, p + 16, 8); memcpy(&sz, p + 24, 8);
+@@ -611,7 +629,7 @@ static void nq_record_one(nq_job *j,const uint8_t *p,op_hdr h) {
+             if(!n->b2tq) n->b2tq=mtl_b2tq_begin();
+             if(n->b2tq) mtl_b2tq_take(n->b2tq, copy, h.size, (uint32_t)offset);
+         }
+-        if(h.op==OP_COPY_T2B && h.size>=8+sizeof(p_copy_b2t)) {
++        if(h.op==OP_COPY_T2B && nq_invalidate_wait_on() && h.size>=8+sizeof(p_copy_b2t)) {
+             const p_copy_b2t *c=(const p_copy_b2t *)(n->bytes+offset+8);
+             if(c->src) nq_write_add(j, n, c->src, 0);
+         }
+@@ -624,7 +642,7 @@ static void nq_record_one(nq_job *j,const uint8_t *p,op_hdr h) {
+ // A piece runs what its command memory holds at submit, as the GPU runs a command set's bytes: the records that fit in it (nvn_piece_record). A game may record over a called
+ // recording before the list that calls it is submitted (docs/reference/nvn-objects.md, "A called recording recorded over before its caller is submitted")
+ static void nq_flatten(nq_job *j,const uint8_t *list) {
+-    const int ubq = mtl_ub_snap_mode() >= 2, sbq = j->cs && mtl_sb_snap_on();
++    const int ubq = mtl_ub_snap_mode() >= 2, sbq = j->cs && mtl_sb_snap_on(), track_w = nq_invalidate_wait_on();
+     for(const uint8_t *e=list;;e+=8) {
+         uint64_t v; memcpy(&v,e,8); unsigned k=ctl_kind(v);
+         if(k==CTL_LINK) { e=ctl_addr(v)-8; continue; }
+@@ -637,12 +655,12 @@ static void nq_flatten(nq_job *j,const uint8_t *list) {
+                 const uint8_t *run = p;
+                 const int snap = ubq && !j->waits;
+                 if(snap && (h.op == OP_BIND_UBO_SMALL || h.op == OP_BIND_UBO)) nq_ubq_rec(cur, p, h);
+-                else if(nq_is_write_op(h.op)) nq_track_rec(j, cur, p, h, sbq);
++                else if((track_w || sbq) && nq_is_write_op(h.op)) nq_track_rec(j, cur, p, h, sbq, track_w);
+                 p += h.size;
+                 have = nvn_piece_record(list,v,p,pe,&h);
+                 while(have && nq_is_plain_op(h.op)) {
+                     if(snap && (h.op == OP_BIND_UBO_SMALL || h.op == OP_BIND_UBO)) nq_ubq_rec(cur, p, h);
+-                    else if(nq_is_write_op(h.op)) nq_track_rec(j, cur, p, h, sbq);
++                    else if((track_w || sbq) && nq_is_write_op(h.op)) nq_track_rec(j, cur, p, h, sbq, track_w);
+                     p += h.size;
+                     have = nvn_piece_record(list,v,p,pe,&h);
+                 }
+@@ -661,11 +679,11 @@ static void nq_flatten(nq_job *j,const uint8_t *list) {
+                     }
+                     uint32_t opc = h.op & 0xff;
+                     int want_ubq = snap && (opc == OPC_UBO || (opc == OPC_BUFS && ((h.op >> 8) & 0x3f) == OP_BIND_UBO_SMALL));
+-                    int want_ssbo = opc == OPC_BUFS && ((h.op >> 8) & 0x3f) == OP_BIND_SSBO;
++                    int want_ssbo = (sbq || track_w) && opc == OPC_BUFS && ((h.op >> 8) & 0x3f) == OP_BIND_SSBO;
+                     uint8_t *d0 = dst;
+                     dst += rec_expand_h(h, p, dst);
+                     if(want_ubq) for(uint8_t *q = d0; q + 8 <= dst; ) { op_hdr x; memcpy(&x, q, 8); if(x.size < 8) break; nq_ubq_rec(cur, q, x); q += x.size; }
+-                    else if(want_ssbo) for(uint8_t *q = d0; q + 8 <= dst; ) { op_hdr x; memcpy(&x, q, 8); if(x.size < 8) break; if(x.op == OP_BIND_SSBO) nq_track_rec(j, cur, q, x, sbq); q += x.size; }
++                    else if(want_ssbo) for(uint8_t *q = d0; q + 8 <= dst; ) { op_hdr x; memcpy(&x, q, 8); if(x.size < 8) break; if(x.op == OP_BIND_SSBO) nq_track_rec(j, cur, q, x, sbq, track_w); q += x.size; }
+                     p += h.size;
+                     have = nvn_piece_record(list,v,p,pe,&h);
+                 } while(have && rec_compact(h.op));
+@@ -754,6 +772,7 @@ static void nq_wr_note_max(uint64_t ns) {
+ // after InvalidateMappedRange. Waits only on the specific writer receipts (never unrelated later
+ // work) and yields immediately if every non-empty queue is parked on an unsignaled CPU event.
+ void nvn_queue_wait_range(uint64_t lo, uint64_t hi) {
++    if (!nq_invalidate_wait_on()) return;
+     atomic_fetch_add_explicit(&nq_wr_calls, 1, memory_order_relaxed);
+     if (hi <= lo || !atomic_load_explicit(&nq_writes_n, memory_order_acquire)) return;
+     uint64_t t0 = now_ns();
+diff --git a/dm/gfx/tests/Makefile b/dm/gfx/tests/Makefile
+index 94bcb66e..7fc779f3 100644
+--- a/dm/gfx/tests/Makefile
++++ b/dm/gfx/tests/Makefile
+@@ -1444,13 +1444,14 @@ check_t_sb_snap: t_sb_snap
+ 	MTL_DEBUG_LAYER=1 DM_RES_CHECK=1 DM_NVN_SB_SNAP=1 DM_NVN_UB_SNAP=0 DM_NVN_ENC_THREAD=1 ./t_sb_snap
+ 	MTL_DEBUG_LAYER=1 DM_RES_CHECK=1 DM_NVN_SB_SNAP=0 DM_NVN_ENC_THREAD=1 ./t_sb_snap
+ 
+-# InvalidateMappedRange synchronization with pending GPU writes (issue #4049)
++# InvalidateMappedRange synchronization with pending GPU writes (issues #4049, #4146)
+ t_invalidate_sync: $(OBJ_DIR)/t/t_invalidate_sync.m.o $(MTL_T_NOHLE_OBJ)
+ 	clang $(CFLAGS) -fobjc-arc -o $@ $^ $(FW)
+ .PHONY: check_t_invalidate_sync
+ check_t_invalidate_sync: t_invalidate_sync
+-	MTL_DEBUG_LAYER=1 DM_RES_CHECK=1 DM_NVN_SB_SNAP=1 ./t_invalidate_sync
+-	MTL_DEBUG_LAYER=1 DM_RES_CHECK=1 DM_NVN_SB_SNAP=0 ./t_invalidate_sync
++	MTL_DEBUG_LAYER=1 DM_RES_CHECK=1 DM_NVN_INVALIDATE_WAIT=1 DM_NVN_SB_SNAP=1 ./t_invalidate_sync
++	MTL_DEBUG_LAYER=1 DM_RES_CHECK=1 DM_NVN_INVALIDATE_WAIT=1 DM_NVN_SB_SNAP=0 ./t_invalidate_sync
++	MTL_DEBUG_LAYER=1 DM_RES_CHECK=1 DM_NVN_INVALIDATE_WAIT=0 DM_NVN_SB_SNAP=1 ./t_invalidate_sync
+ 
+ # Native Yaz0 decoder used by shader_split.py (dm/gfx/tools/yaz0.c): CPU test and exact-buffer ASan/UBSan target (also brings yaz0.c into lint_c.py compdb)
+ t_yaz0: t_yaz0.c ../tools/yaz0.c
+diff --git a/dm/gfx/tests/t_invalidate_sync.m b/dm/gfx/tests/t_invalidate_sync.m
+index 8f601fd3..e5ac6bda 100644
+--- a/dm/gfx/tests/t_invalidate_sync.m
++++ b/dm/gfx/tests/t_invalidate_sync.m
+@@ -1,7 +1,11 @@
+-// InvalidateMappedRange synchronization with pending GPU writes (issue #4049):
+-// - nvnMemoryPoolInvalidateMappedRange / nvnBufferInvalidateMappedRange wait for overlapping
+-//   queued or in-flight GPU writes (sized and size-0 compute SSBOs, CopyBufferToBuffer, ClearBuffer)
+-//   so CPU readbacks observe them even without an explicit nvnSyncWait;
++// InvalidateMappedRange synchronization with pending GPU writes (issues #4049, #4146):
++// - by default (invalidate_wait off / DM_NVN_INVALIDATE_WAIT=0), InvalidateMappedRange follows NVN's
++//   non-blocking CPU cache-invalidate semantics: no write ranges are tracked and overlapping queued
++//   GPU writes do not block InvalidateMappedRange;
++// - with invalidate_wait on (or DM_NVN_INVALIDATE_WAIT=1), nvnMemoryPoolInvalidateMappedRange /
++//   nvnBufferInvalidateMappedRange wait for overlapping queued or in-flight GPU writes (sized and
++//   size-0 compute SSBOs, CopyBufferToBuffer, ClearBuffer) so unsynchronized CPU readbacks observe
++//   them without an explicit nvnSyncWait;
+ // - non-overlapping ranges and learned read-only compute SSBO inputs do not stall on held work;
+ // - a queue parked on an unsignaled CPU event does not deadlock InvalidateMappedRange, and once
+ //   the CPU signals the event, a follow-up InvalidateMappedRange waits and observes the write;
+@@ -144,6 +148,46 @@ int main(void) { @autoreleasepool {
+     P(nvnBufferBuilderSetStorage)(&bb, &pool, UNBOUND_OFF, 1088);
+     require(P(nvnBufferInitialize)(&out_buf, &bb), "buffer initialized");
+ 
++    if (!nq_invalidate_wait_on()) {
++        // Default non-blocking NVN semantics (#4146): overlapping queued writes neither record
++        // nq_writes entries nor block InvalidateMappedRange.
++        u32_at(RO_OFF)[0] = 0x12345678u;
++        u32_at(OUT_OFF)[0] = 0;
++        u32_at(UNBOUND_OFF)[0] = 0;
++        u32_at(OTHER_OFF)[0] = 0;
++        u32_at(SRC_OFF)[0] = 0xDEAD1234u;
++        nvn_queue_test_hold(1);
++        reset_cmd();
++        P(nvnCommandBufferBeginRecording)(&cmd);
++        P(nvnCommandBufferBindProgram)(&cmd, &prog_copy, NVN_SHADER_STAGE_COMPUTE_BIT);
++        P(nvnCommandBufferBindStorageBuffer)(&cmd, NVN_SHADER_STAGE_COMPUTE, 0, ro_addr, 256);
++        P(nvnCommandBufferBindStorageBuffer)(&cmd, NVN_SHADER_STAGE_COMPUTE, 1, out_addr, 256);
++        P(nvnCommandBufferDispatchCompute)(&cmd, 1, 1, 1);
++        P(nvnCommandBufferBindStorageBuffer)(&cmd, NVN_SHADER_STAGE_COMPUTE, 1, unbound_addr, 0);
++        P(nvnCommandBufferDispatchCompute)(&cmd, 1, 1, 1);
++        P(nvnCommandBufferCopyBufferToBuffer)(&cmd, src_addr, base + OTHER_OFF, 64, 0);
++        NVNcommandHandle h0 = P(nvnCommandBufferEndRecording)(&cmd);
++        P(nvnQueueSubmitCommands)(&queue, 1, &h0);
++
++        CHECK(atomic_load_explicit(&nq_writes_n, memory_order_acquire) == 0, "no pending write ranges tracked when invalidate_wait is off");
++        uint64_t t0 = now_ns();
++        P(nvnMemoryPoolInvalidateMappedRange)(&pool, OUT_OFF, 256);
++        P(nvnBufferInvalidateMappedRange)(&out_buf, 0, 1088);
++        P(nvnMemoryPoolInvalidateMappedRange)(&pool, OTHER_OFF, 64);
++        uint64_t dt_off = (now_ns() - t0) / 1000000ull;
++        CHECK(dt_off < 50 && u32_at(OUT_OFF)[0] == 0 && u32_at(UNBOUND_OFF)[0] == 0 && u32_at(OTHER_OFF)[0] == 0,
++              "invalidate returns immediately without waiting on held GPU writes when off");
++
++        nvn_queue_test_hold(0);
++        P(nvnQueueFinish)(&queue);
++        CHECK(u32_at(OUT_OFF)[0] == (0x12345678u ^ 0x5A5A5A5Au), "sized compute SSBO write completes on QueueFinish");
++        CHECK(u32_at(UNBOUND_OFF)[0] == (0x12345678u ^ 0x5A5A5A5Au), "unbounded compute SSBO write completes on QueueFinish");
++        CHECK(u32_at(OTHER_OFF)[0] == 0xDEAD1234u, "CopyBufferToBuffer completes on QueueFinish");
++        CHECK(!mtl_last_commit_error(), "no GPU error");
++        printf("checks: %d, failures: %d\n", checks, failures);
++        return failures ? 1 : 0;
++    }
++
+     // 1. Queued sized compute SSBO write observed via InvalidateMappedRange without nvnSyncWait.
+     u32_at(RO_OFF)[0] = 0x12345678u;
+     u32_at(OUT_OFF)[0] = 0;
+diff --git a/dm/tools/docs_patches.py b/dm/tools/docs_patches.py
+index e801f64a..c3eeeef8 100644
+--- a/dm/tools/docs_patches.py
++++ b/dm/tools/docs_patches.py
+@@ -73,6 +73,8 @@ SWITCH_BINDING = [
+      'why': 'unified memory semantics for pools the CPU writes without a flush; off by default because page write-protection faults heavily on unaffected games'}),
+     ('feedback_snap', '', {'what': 'draws that sample their own colour attachment read a snapshot', 'now': 'game', 'goal': 'host', 'purpose': 'rendering',
+      'why': 'the replay could find such draws itself, at the cost of a pass split each'}),
++    ('invalidate_wait', '', {'what': 'InvalidateMappedRange waits for overlapping queued GPU writes', 'now': 'game', 'goal': 'game', 'purpose': 'rendering',
++     'why': 'in NVN InvalidateMappedRange is a non-blocking CPU cache invalidate; waiting globally stalls games that invalidate GPU-written ranges inside graphics submissions (Tears of the Kingdom #4146, Ocarina of Time), so the wait is opt-in for games whose unsynchronized readbacks race nq_worker translation (Donkey Kong Bananza #4049)'}),
+     ('present_snap', '', {'what': 'present snapshots', 'now': 'game', 'goal': 'host', 'purpose': 'rendering', 'why': f'a setting the game was tested with: {DEFAULT_SOON}'}),
+     ('pso_mtl4', '', {'what': 'MTL4Compiler pipelines on iOS', 'now': 'game', 'goal': 'host', 'purpose': 'rendering', 'why': f'a setting the game was tested with on an iPhone: {DEFAULT_SOON}'}),
+     ('nvn_prefetch', '', {'what': "a program's shader libraries loaded in the background", 'now': 'game', 'goal': 'host', 'purpose': 'memory',
+diff --git a/docs/reference/nvn-objects.md b/docs/reference/nvn-objects.md
+index 70f1a876..b442c92c 100644
+--- a/docs/reference/nvn-objects.md
++++ b/docs/reference/nvn-objects.md
+@@ -1654,12 +1654,12 @@ The MKW NSP folder's `0400C3F00006E000-work/analysis/dirty-range-cache-20261117/
+ 
+ - **Symptom:** GPU-driven visibility or culling readbacks that read a CPU-mapped buffer after `nvnMemoryPoolInvalidateMappedRange` (or `nvnBufferInvalidateMappedRange`) without an intervening `nvnSyncWait` repeatedly see stale zeros/cleared sentinel data on `dmhost`, causing world geometry driven by the readback to stay bare or load in patchily until a camera jump or frame hitch. In Donkey Kong Bananza on Hilltop Layer, `ModelCluster` grass stops at sharp cell boundaries (`readSelectedCells` at `main+0x11a7e0` reads `count == 0` from double-buffered `SsboSelectedCells` on ~99.8% of 60 fps frames).
+ - **Cause:** `nvnMemoryPoolInvalidateMappedRange` and `nvnBufferInvalidateMappedRange` were empty no-ops in `dm/gfx/nvn/hle_nvn.c`. On Switch 2 hardware, `nvnQueueSubmitCommands` kicks commands straight to the GPU so mid-frame compute writes (such as `7516216f8dcdb9e1_b` right after the depth prepass on async compute queue `q=8`) land before the next frame's `readSelectedCells` (~2.8 ms after `Submit`). On `dmhost`, `nvn_queue.inc`'s async `nq_worker` translation thread adds ~5–11 ms of CPU encode latency before Metal even starts executing the pass, plus GPU time, so the CPU read consistently beat the queued GPU write. Additionally, `nq_worker` did not publish a completed job's receipt until the queue was visited again after round-robin when its final node ended in an event signal, delaying receipt publication behind another queue's encoding.
+-- **Fix:** general, in the host (`dm/gfx/nvn/nvn_queue.inc`, `dm/gfx/nvn/hle_nvn.c`, `dm/gfx/nvn/nvn_mtl.h`, `dm/gfx/nvn/nvn_mtl.m`):
+-  - Track pending GPU-written guest address ranges (`[lo, hi)`) per submitted `nq_job` paired with its `nq_receipt`: writable compute SSBOs dispatched via `OP_DISPATCH` (using `mtl_cs_sb_masks`, resolving `size == 0` bindings via `mtl_pool_span`, skipping read-only graphics SSBOs and learned read-only compute slots) plus `OP_COPY_B2B`, `OP_CLEAR_BUF`, `OP_UPDATE_UB`, `OP_COPY_T2B`, `OP_REPORT_COUNTER`, `OP_REPORT_VALUE`, and `OP_TF_BIND`.
++- **Fix:** opt-in per game via profile key `invalidate_wait on` (`DM_GAME_INVALIDATE_WAIT`, overridable with `DM_NVN_INVALIDATE_WAIT=0/1`), in `dm/gfx/nvn/nvn_queue.inc`, `dm/gfx/nvn/hle_nvn.c`, `dm/gfx/nvn/nvn_mtl.h`, `dm/gfx/nvn/nvn_mtl.m`, and `dm/games/game.py`. By default `InvalidateMappedRange` remains a non-blocking NVN cache-invalidate no-op with zero write-range tracking, because turning it into a blocking GPU wait globally serialized single-command-buffer games that invalidate double-buffered GPU-written SSBOs without expecting a GPU stall (Tears of the Kingdom [#4146](https://github.com/seedds/nxnative/issues/4146): 5–6 ms/frame GPU wait, ~2M worker spin-yields/300 frames, +1.5–2.6 ms GPU p50, 22–44 dropped frames/300 on MacBook Air M4; Ocarina of Time Lake Hylia: stutter and ~3 ms/frame remaining wait even with per-node receipts). When `invalidate_wait` is enabled (Donkey Kong Bananza):
++  - Track pending GPU-written guest address ranges (`[lo, hi)`) per command node paired with its `nq_receipt`: writable compute SSBOs dispatched via `OP_DISPATCH` (using `mtl_cs_sb_masks`, resolving `size == 0` bindings via `mtl_pool_span`, skipping read-only graphics SSBOs and learned read-only compute slots) plus `OP_COPY_B2B`, `OP_CLEAR_BUF`, `OP_UPDATE_UB`, `OP_COPY_T2B`, `OP_REPORT_COUNTER`, `OP_REPORT_VALUE`, and `OP_TF_BIND`.
+   - Publish completed empty jobs immediately after `mtl_sub_commit` in `nq_worker` (before round-robining to another queue) so receipts for signal-terminated jobs publish without waiting for unrelated queues.
+-  - Wire `nvnMemoryPoolInvalidateMappedRange` and `nvnBufferInvalidateMappedRange` to `nvn_queue_wait_range(lo, hi)`, which prunes completed entries, returns immediately when no unfinished overlapping GPU write exists, waits only on the specific overlapping writer receipts and their Metal fences when one does, and aborts without deadlocking if `nq_worker` is idle with all non-empty queues parked on unsignaled CPU events (`nq_parked_cpu`).
+-- **Check:** `make -C dm/gfx/tests GAME=<id> check_t_invalidate_sync` (`MTL_DEBUG_LAYER=1 DM_RES_CHECK=1`, `DM_NVN_SB_SNAP=0/1`, 22 checks each): covers sized and `size == 0` compute SSBO writes via pool and buffer invalidation, `CopyBufferToBuffer`, `ClearBuffer`, non-blocking fast paths for non-overlapping ranges and learned RO SSBO slots, and deadlock safety on a CPU-event-parked queue; plus `check_t_sb_snap`, `check_t_wait_event`, `check_t_queue_lifetime`, and `check_t_linear_readback`. Verified live on Donkey Kong Bananza Hilltop Layer (`Mac16,7` M4 Pro, `DM_UPSCALER=metalfx`): grass fills continuously across every visible cell (`shot_4480.png`, `shot_4640.png`) at 60.0 fps (`frame time p50 16.67 ms`, `acquire thread CPU 0.58 ms` vs `0.53 ms` baseline).
+-- **Found on:** [Donkey Kong Bananza](../../dm/games/040074A01BF12000/README.md) v458752 ([issue #4049](https://github.com/seedds/nxnative/issues/4049)).
++  - Wire `nvnMemoryPoolInvalidateMappedRange` and `nvnBufferInvalidateMappedRange` to `nvn_queue_wait_range(lo, hi)`, which returns immediately when `invalidate_wait` is off, otherwise prunes completed entries, waits only on the specific overlapping writer receipts and their Metal fences, and aborts without deadlocking if `nq_worker` is idle with all non-empty queues parked on unsignaled CPU events (`nq_parked_cpu`).
++- **Check:** `make -C dm/gfx/tests GAME=<id> check_t_invalidate_sync` (`MTL_DEBUG_LAYER=1 DM_RES_CHECK=1`, `DM_NVN_INVALIDATE_WAIT=1` with `DM_NVN_SB_SNAP=0/1` and `DM_NVN_INVALIDATE_WAIT=0` with `DM_NVN_SB_SNAP=1`): covers non-blocking default behavior with zero tracked writes, sized and `size == 0` compute SSBO writes via pool and buffer invalidation, `CopyBufferToBuffer`, `ClearBuffer`, non-blocking fast paths for non-overlapping ranges and learned RO SSBO slots, and deadlock safety on a CPU-event-parked queue; plus `check_t_sb_snap`, `check_t_wait_event`, `check_t_queue_lifetime`, and `check_t_linear_readback`. Verified live on Donkey Kong Bananza Hilltop Layer (`Mac16,7` M4 Pro, `DM_UPSCALER=metalfx`): grass fills continuously across every visible cell (`shot_4480.png`, `shot_4640.png`) at 60.0 fps (`frame time p50 16.67 ms`, `acquire thread CPU 0.58 ms` vs `0.53 ms` baseline).
++- **Found on:** [Donkey Kong Bananza](../../dm/games/040074A01BF12000/README.md) v458752 ([issue #4049](https://github.com/seedds/nxnative/issues/4049)); default-off opt-in gating after regression on [The Legend of Zelda: Tears of the Kingdom](../../dm/games/0100F2C0115B6000/README.md) ([issue #4146](https://github.com/seedds/nxnative/issues/4146)) and [The Legend of Zelda: Ocarina of Time](../../dm/games/0400486024DEC000/README.md).
+ ### A readback waited for the writer's whole submission
+ - **Symptom:** a game that reads back a GPU-written buffer every frame through `nvnMemoryPoolInvalidateMappedRange` or `nvnBufferInvalidateMappedRange` loses frames in heavy scenes, while its own threads are mostly idle and the GPU has time to spare. Donkey Kong Bananza at full decoration distance (about 20,000 draws a frame) ran gameplay at 51-56 fps on an M3 Max, and dropped itself to 30 fps on late frames; the log's `readback waits` line showed 13-15 ms a frame in one call (8-11 ms waiting for a writer's translation, 4-5 ms for the GPU).
+ - **Cause:** the wait of [CPU readbacks via InvalidateMappedRange race queued GPU writes](#cpu-readbacks-via-invalidatemappedrange-race-queued-gpu-writes) tracked each GPU write with its job's receipt, which `nq_worker` publishes only after the job's last node is committed. A reader waited for the rest of the writer's submission to be translated and for all of it to run on the GPU, not just for the command buffer that writes the range; with a later node parked on an unsignaled CPU event, the wait gave up and the read saw stale memory.

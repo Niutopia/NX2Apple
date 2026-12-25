@@ -43,3 +43,10 @@
 0088-build-seed-preserve-dlc-aoc-and-harden-shader-ma.patch
 0089-tools-arm32-xlate-use-binary-stdin-and-lf-fixups.patch
 0090-tools-romfs-image-include-supplemental-gl-shader.patch
+0091-gfx-nvn-wait-for-the-writing-command-buffer-at.patch
+0092-gfx-nvn-make-invalidatemappedrange-gpu-wait-opt.patch
+0093-host-read-invalidate-wait-from-the-runtime-profi.patch
+0094-rewriter-nso-match-share-function-lookup-and-ali.patch
+0095-rewriter-share-cached-image-text-view-and-pre-fi.patch
+0096-games-totk-backport-the-ultrahand-recall-screen.patch
+0097-host-input-fall-back-to-report-0x30-for-silent-s.patch
